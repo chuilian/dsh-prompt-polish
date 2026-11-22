@@ -185,8 +185,8 @@ argument that replaced the extrapolation is weaker than running it.
 
 `/prompt-polish/polish` spends the deployment's model quota and is reachable from a page, so
 it is fenced exactly the way DSH fences its own `/api` bridge: the request authority must be
-loopback or an authority this deployment declares (including the connection service's own
-`trustedHosts`), `Sec-Fetch-Site` may not be `cross-site`, and `Origin`, when present, must
+loopback, the listener's own bind address, or an authority this deployment declares (including
+the connection service's own `trustedHosts`), `Sec-Fetch-Site` may not be `cross-site`, and `Origin`, when present, must
 match the request authority. Bodies are capped at 256 KiB and drained on overflow. The Host
 never reads a file, never touches the session log, and returns no credential or route
 secret — only the provider and model id already visible in the composer.

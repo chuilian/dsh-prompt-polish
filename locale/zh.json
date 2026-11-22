@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "提示词美化",
-    "description": "用 profile 当前的模型把输入框里的草稿改写成专业、准确、可执行的提示词，并在发送前给出美化前后对比。"
+    "description": "用 profile 当前的模型把输入框里的草稿改写成专业、准确、可执行的提示词，并在发送前给出美化前后对比。",
+    "detail": "docs/DETAIL.md"
   }
 }

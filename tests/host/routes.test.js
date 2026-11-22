@@ -79,7 +79,14 @@ function fakeLlm(script) {
  */
 function fakeHostCtx(services = {}) {
   const routes = [];
-  const provided = { connection: { trustedHosts: [] }, ...services };
+  const webServer = {
+    host: services.webServerHost,
+    register: (route) => {
+      routes.push(route);
+      return () => {};
+    }
+  };
+  const provided = { connection: { trustedHosts: [] }, ...services, webServer };
   return {
     routes,
     logger: { error() {}, info() {}, warn() {}, ...services.logger },
@@ -103,12 +110,7 @@ function fakeHostCtx(services = {}) {
       });
       return () => {};
     },
-    webServer: {
-      register: (route) => {
-        routes.push(route);
-        return () => {};
-      }
-    }
+    webServer
   };
 }
 
@@ -399,6 +401,19 @@ test("access: a declared deployment authority is allowed through the host fence"
   registerPolishRoutes(ctx, { config: () => effectiveConfig({ trustedHosts: ["nas.local"] }) });
   const response = await call(ctx, fakeRequest({ body: { text: "hi" }, headers: { host: "nas.local:19387" } }));
   assert.equal(response.status, 200);
+});
+
+test("access: the listener's bind address is trusted on any port", async () => {
+  const ctx = fakeHostCtx({
+    webServerHost: "192.168.1.50",
+    llm: fakeLlm(replyStream('{"prompt":"ok"}')),
+    agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) }
+  });
+  registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
+  const own = await call(ctx, fakeRequest({ body: { text: "hi" }, headers: { host: "192.168.1.50:19387" } }));
+  assert.equal(own.status, 200);
+  const other = await call(ctx, fakeRequest({ body: { text: "hi" }, headers: { host: "192.168.1.51:19387" } }));
+  assert.equal(other.status, 403);
 });
 
 test("transport: methods, unknown actions, and oversized bodies are refused explicitly", async () => {
