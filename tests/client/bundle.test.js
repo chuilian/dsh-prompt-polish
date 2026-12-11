@@ -53,11 +53,35 @@ const EXPECTED_SLOTS = ["conversation.input.right", "conversation.input.overlay"
  */
 function stubReact() {
   const effects = [];
+  /**
+   * The hook slots of the component under test.
+   *
+   * Real React keys these by position within one render pass; this stub does the
+   * same, and the caller resets the cursor before each render (see
+   * {@link entryProps}). That makes a state change observable across renders —
+   * without it, every `useState` would be a constant and any UI that only appears
+   * after a click would be untestable.
+   */
+  const hooks = [];
+  let cursor = 0;
   return {
     effects,
+    resetHooks: () => {
+      cursor = 0;
+    },
     Fragment: Symbol("Fragment"),
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
-    useState: (initial) => [typeof initial === "function" ? initial() : initial, () => {}],
+    useState: (initial) => {
+      const index = cursor;
+      cursor += 1;
+      if (!(index in hooks)) hooks[index] = typeof initial === "function" ? initial() : initial;
+      return [
+        hooks[index],
+        (next) => {
+          hooks[index] = typeof next === "function" ? next(hooks[index]) : next;
+        }
+      ];
+    },
     useEffect: (callback) => {
       const cleanup = callback();
       effects.push(cleanup);
@@ -345,6 +369,8 @@ async function withFetch(handler, body) {
  * @returns {object} the entry props.
  */
 function entryProps(loaded, store, overrides = {}) {
+  // Each call stands in for one render pass, so the hook cursor restarts here.
+  loaded.react?.resetHooks?.();
   const { draft = "", sessionId = "s-1", inputActions, t } = overrides;
   return {
     useInput: (selector) => selector({ draft }),
@@ -591,6 +617,18 @@ test("errorText: known refusal codes are localized, unknown ones keep the Host's
     }
   }
   assert.deepEqual(Object.keys(dictionaries.zh).sort(), Object.keys(dictionaries.en).sort());
+
+  // Every mode and every preset the Host advertises needs a label; otherwise the
+  // pickers fall back to raw ids, which reads as a broken build rather than a
+  // missing translation.
+  const { KNOWN_MODES } = loaded.exports.__test;
+  const { MODES } = await import("../../lib/host/modes.js");
+  const { PRESETS } = await import("../../lib/host/presets.js");
+  assert.deepEqual(KNOWN_MODES.slice().sort(), MODES.map((mode) => mode.id).sort(), "the client's fallback mode list matches the Host's catalogue");
+  for (const locale of ["zh", "en"]) {
+    for (const mode of MODES) assert.ok(Object.hasOwn(dictionaries[locale], `mode.${mode.id}`), `${locale} is missing mode.${mode.id}`);
+    for (const preset of PRESETS) assert.ok(Object.hasOwn(dictionaries[locale], `preset.${preset.id}`), `${locale} is missing preset.${preset.id}`);
+  }
 });
 
 test("button: disabled until there is a draft, and busy while a call is running", async () => {
@@ -656,12 +694,21 @@ test("button: a click posts the draft, the locale, and the session to the Host r
     }
   );
 
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "/prompt-polish/polish");
-  assert.equal(calls[0].init.method, "POST");
-  assert.equal(calls[0].init.headers["content-type"], "application/json");
-  assert.equal(calls[0].init.credentials, "same-origin");
-  assert.deepEqual(JSON.parse(calls[0].init.body), { text: "raw draft", locale: "zh", sessionId: "s-1" });
+  // Two calls: the polish itself, then the local diff for the diff view. The diff
+  // costs no model call, so it must not be counted as one.
+  const polishCalls = calls.filter((entry) => entry.url === "/prompt-polish/polish");
+  assert.equal(polishCalls.length, 1);
+  assert.equal(polishCalls[0].url, "/prompt-polish/polish");
+  assert.equal(polishCalls[0].init.method, "POST");
+  assert.equal(polishCalls[0].init.headers["content-type"], "application/json");
+  assert.equal(polishCalls[0].init.credentials, "same-origin");
+  assert.deepEqual(JSON.parse(polishCalls[0].init.body), {
+    text: "raw draft",
+    locale: "zh",
+    sessionId: "s-1",
+    mode: "polish",
+    variants: 1
+  });
 
   assert.equal(store.getSnapshot().phase, "ready");
   assert.equal(store.getSnapshot().open, true);
@@ -1040,6 +1087,55 @@ test("dialog: a provider that aborts is still reported, because the panel is sti
   assert.equal(store.getSnapshot().errorCode, "aborted");
 });
 
+test("dialog: undo and redo move the composer through the replaced drafts", async () => {
+  // Undo restores what the composer held BEFORE the replace; redo restores the
+  // rewrite that was applied. Both are local text writes — neither re-runs the model.
+  const loaded = await loadBundle();
+  const { PolishDialog, createStore } = loaded.exports.__test;
+  const store = createStore();
+  const written = [];
+  const calls = [];
+  loaded.exports.apply(fakeClientCtx());
+
+  store.actions.start({ original: "my own draft" });
+  store.actions.succeed({ prompt: "rewritten draft", structured: true });
+
+  await withFetch(
+    async (url) => {
+      calls.push(url);
+      return { async json() { return { ok: true, value: {} }; } };
+    },
+    async () => {
+      const props = () => entryProps(loaded, store, { inputActions: { setDraft: (text) => written.push(text) }, t: (key) => key });
+      const footerOf = (element) => walk(element).find((entry) => entry.props?.className === "dsh-pp-dialog").props.footer;
+
+      // Apply first, so there is something to undo.
+      const applyButton = walk(footerOf(PolishDialog(props()))).filter((entry) => entry.props?.variant === "primary").pop();
+      applyButton.props.onClick();
+      assert.deepEqual(written, ["rewritten draft"]);
+
+      // Now undo it.
+      store.actions.start({ original: "my own draft" });
+      store.actions.succeed({ prompt: "rewritten draft", structured: true });
+      // `walk` keeps only `type`/`props`, so the label is not addressable; the ready
+      // footer's ghosts are undo → retry → copy in that order.
+      const ghostsOf = (footer) => walk(footer).filter((entry) => entry.props?.variant === "ghost");
+      const undoButton = ghostsOf(footerOf(PolishDialog(props())))[0];
+      assert.ok(undoButton !== undefined, "the ready footer offers an undo once something was replaced");
+      undoButton.props.onClick();
+      assert.deepEqual(written, ["rewritten draft", "my own draft"]);
+
+      // And redo it.
+      const redoButton = ghostsOf(footerOf(PolishDialog(props())))[0];
+      assert.ok(redoButton !== undefined, "an undone replacement can be walked forward again");
+      redoButton.props.onClick();
+      assert.deepEqual(written, ["rewritten draft", "my own draft", "rewritten draft"]);
+    }
+  );
+
+  assert.equal(calls.some((url) => url === "/prompt-polish/polish"), false, "undo and redo never call the model");
+});
+
 test("dialog: replace-draft writes into the composer of the same session", async () => {
   const loaded = await loadBundle();
   const { PolishDialog, createStore, dictionaries } = loaded.exports.__test;
@@ -1060,7 +1156,8 @@ test("dialog: replace-draft writes into the composer of the same session", async
 
   applyButton.props.onClick();
   assert.deepEqual(written, ["polished"]);
-  assert.equal(store.getSnapshot().open, false);
+  // The panel stays open so the undo it now offers is actually reachable.
+  assert.equal(store.getSnapshot().open, true, "replacing must not close the panel the undo lives in");
   assert.equal(store.getSnapshot().notice.text, zh["notice.applied"]);
 });
 
@@ -1091,8 +1188,9 @@ test("dialog: polish-again re-runs the same original through the Host", async ()
     }
   );
 
-  assert.equal(calls.length, 1);
-  assert.deepEqual(JSON.parse(calls[0].init.body).text, "the original draft");
+  const polishCalls = calls.filter((entry) => entry.url === "/prompt-polish/polish");
+  assert.equal(polishCalls.length, 1);
+  assert.deepEqual(JSON.parse(polishCalls[0].init.body).text, "the original draft");
   assert.equal(store.getSnapshot().prompt, "second rewrite");
   assert.equal(store.getSnapshot().open, true);
 });
@@ -1248,3 +1346,542 @@ test("secondsOf: formats the elapsed time the panel shows", async () => {
   assert.equal(secondsOf(undefined), "0.0");
   assert.equal(secondsOf(Number.NaN), "0.0");
 });
+
+//#region the modes, alternatives, diff, lint, presets, and undo
+
+test("store: a run carries the chosen mode and alternative count to the Host", async () => {
+  const loaded = await loadBundle();
+  const { PolishButton, createStore } = loaded.exports.__test;
+  const store = createStore();
+  loaded.exports.apply(fakeClientCtx());
+  const bodies = [];
+
+  store.actions.setMode("structure");
+  store.actions.setVariants(3);
+
+  await withFetch(
+    async (url, init) => {
+      bodies.push({ url, body: JSON.parse(init.body) });
+      return { async json() { return { ok: true, value: { prompt: "x", structured: true } }; } };
+    },
+    async () => {
+      walk(PolishButton(entryProps(loaded, store, { draft: "raw" })))
+        .find((entry) => entry.type === "button")
+        .props.onClick();
+      await settle();
+    }
+  );
+
+  const polish = bodies.find((entry) => entry.url === "/prompt-polish/polish");
+  assert.equal(polish.body.mode, "structure");
+  assert.equal(polish.body.variants, 3);
+});
+
+test("store: an unknown mode is forwarded and then corrected by the Host's answer", async () => {
+  // The client must not police the mode list: a Host release can add one, and a
+  // client that rejected it would make the new mode unreachable. The Host's own
+  // `resolveMode` substitutes the default, and `succeed` writes that back — so the
+  // picker ends up showing the mode that actually ran, not the one that was asked
+  // for.
+  const loaded = await loadBundle();
+  const { createStore } = loaded.exports.__test;
+  const store = createStore();
+  store.actions.setMode("polish");
+  store.actions.setVariants(1);
+
+  store.actions.setMode("from-a-newer-host");
+  assert.equal(store.getSnapshot().mode, "from-a-newer-host");
+
+  store.actions.start({ original: "d" });
+  store.actions.succeed({ prompt: "p", structured: true, mode: "polish" });
+  assert.equal(store.getSnapshot().mode, "polish", "the mode that actually ran wins");
+
+  store.actions.setVariants(9);
+  assert.equal(store.getSnapshot().variants, 3, "the count is clamped to the Host's ceiling");
+  store.actions.setVariants(0);
+  assert.equal(store.getSnapshot().variants, 3, "zero is not a run");
+});
+
+test("store: alternatives are selectable, and the panes follow the selection", async () => {
+  const loaded = await loadBundle();
+  const { createStore } = loaded.exports.__test;
+  const store = createStore();
+  store.actions.start({ original: "draft" });
+  store.actions.succeed({
+    original: "draft",
+    candidates: [
+      { prompt: "first", changes: ["a"], summary: "s1", structured: true },
+      { prompt: "second", changes: ["b"], summary: "s2", structured: true }
+    ]
+  });
+
+  assert.equal(store.getSnapshot().prompt, "first");
+  assert.equal(store.getSnapshot().candidates.length, 2);
+
+  store.actions.selectCandidate(1);
+  assert.equal(store.getSnapshot().prompt, "second");
+  assert.deepEqual(store.getSnapshot().changes, ["b"]);
+  assert.equal(store.getSnapshot().summary, "s2");
+  assert.equal(store.getSnapshot().activeIndex, 1);
+
+  // Out of range clamps instead of producing an empty pane.
+  store.actions.selectCandidate(99);
+  assert.equal(store.getSnapshot().activeIndex, 1);
+  store.actions.selectCandidate(-5);
+  assert.equal(store.getSnapshot().activeIndex, 0);
+  assert.equal(store.getSnapshot().prompt, "first");
+});
+
+test("store: switching alternatives moves the lint report with the panes", async () => {
+  // The Host measures each alternative against the same draft. If the client kept
+  // the first answer's report, the panel would score a rewrite that is not on
+  // screen — the worst kind of wrong, because it looks authoritative.
+  const loaded = await loadBundle();
+  const { createStore } = loaded.exports.__test;
+  const store = createStore();
+  store.actions.start({ original: "draft" });
+  store.actions.succeed({
+    original: "draft",
+    candidates: [
+      { prompt: "first", lint: { after: { score: 70, findings: [] }, delta: { scoreDelta: 10, fixed: [], introduced: [] } } },
+      { prompt: "second", lint: { after: { score: 90, findings: [] }, delta: { scoreDelta: 30, fixed: ["hedging"], introduced: [] } } }
+    ],
+    lint: { before: { score: 60, findings: [] }, after: { score: 70, findings: [] }, delta: { scoreDelta: 10, fixed: [], introduced: [] } }
+  });
+
+  assert.equal(store.getSnapshot().lint.after.score, 70);
+  assert.deepEqual(store.getSnapshot().lint.before, { score: 60, findings: [] }, "the draft's own report is shared by every alternative");
+
+  store.actions.selectCandidate(1);
+  assert.equal(store.getSnapshot().lint.after.score, 90);
+  assert.equal(store.getSnapshot().lint.delta.scoreDelta, 30);
+  assert.deepEqual(store.getSnapshot().lint.before, { score: 60, findings: [] });
+});
+
+test("store: a single-answer Host still renders, because the client falls back to it", async () => {
+  const loaded = await loadBundle();
+  const { createStore } = loaded.exports.__test;
+  const store = createStore();
+  store.actions.start({ original: "draft" });
+  store.actions.succeed({ prompt: "rewritten", structured: true });
+  assert.equal(store.getSnapshot().candidates.length, 1);
+  assert.equal(store.getSnapshot().prompt, "rewritten");
+});
+
+test("store: a rewrite identical to the draft is reported as unchanged", async () => {
+  const loaded = await loadBundle();
+  const { createStore } = loaded.exports.__test;
+  const store = createStore();
+  store.actions.start({ original: "same text" });
+  store.actions.succeed({ prompt: "same text", structured: true });
+  assert.equal(store.getSnapshot().unchanged, true);
+});
+
+test("store: the view switches only to a known one", async () => {
+  const loaded = await loadBundle();
+  const { createStore, VIEWS } = loaded.exports.__test;
+  const store = createStore();
+  assert.equal(store.getSnapshot().view, "compare");
+  store.actions.setView("diff");
+  assert.equal(store.getSnapshot().view, "diff");
+  store.actions.setView("nonsense");
+  assert.equal(store.getSnapshot().view, "diff");
+  assert.deepEqual(VIEWS, ["compare", "diff", "original", "polished"]);
+});
+
+test("store: pressing replace twice on one answer records one replacement", async () => {
+  // The panel stays open after an apply, so a double press is reachable — and two
+  // identical entries would make the human press undo twice to get their draft back.
+  const loaded = await loadBundle();
+  const { createStore } = loaded.exports.__test;
+  const store = createStore();
+  store.actions.pushHistory({ from: "mine", to: "rewritten" });
+  store.actions.pushHistory({ from: "mine", to: "rewritten" });
+  assert.equal(store.getSnapshot().history.length, 1);
+  store.actions.pushHistory({ from: "rewritten", to: "rewritten again" });
+  assert.equal(store.getSnapshot().history.length, 2);
+});
+
+test("store: history records an apply, is bounded, and an undo steps back", async () => {
+  const loaded = await loadBundle();
+  const { createStore, MAX_HISTORY } = loaded.exports.__test;
+  const store = createStore();
+  store.actions.setMaxHistory(3);
+  for (let index = 0; index < 5; index += 1) {
+    store.actions.pushHistory({ from: `draft ${String(index)}`, to: `rewrite ${String(index)}` });
+  }
+  assert.equal(store.getSnapshot().history.length, 3, "the bound is the Host's, not an unbounded list");
+  assert.equal(store.getSnapshot().history[0].from, "draft 2", "the oldest entries are dropped first");
+  assert.equal(store.getSnapshot().historyIndex, 3);
+
+  store.actions.undo();
+  assert.equal(store.getSnapshot().historyIndex, 2);
+  store.actions.redo();
+  assert.equal(store.getSnapshot().historyIndex, 3);
+
+  // A new branch discards whatever was undone, so "redo" can never resurrect a
+  // rewrite the human has since replaced with a different one.
+  store.actions.undo();
+  store.actions.pushHistory({ from: "fresh", to: "fresh rewrite" });
+  assert.equal(store.getSnapshot().history.length, 3);
+  assert.equal(store.getSnapshot().history[2].from, "fresh");
+  assert.equal(store.getSnapshot().historyIndex, 3);
+  assert.ok(MAX_HISTORY >= 3);
+});
+
+test("dialog: the toolbar offers the mode picker in every state, and the tabs only when ready", async () => {
+  const loaded = await loadBundle();
+  const { PolishDialog, createStore, dictionaries } = loaded.exports.__test;
+  const store = createStore();
+  const zh = dictionaries.zh;
+  const t = (key, vars) => {
+    const text = zh[key] ?? key;
+    return vars === undefined ? text : Object.entries(vars).reduce((acc, [name, value]) => acc.replace(`{${name}}`, String(value)), text);
+  };
+
+  // Stub React does not expand function components, so the toolbar is read off the
+  // element the dialog built rather than off a flattened tree.
+  const toolbarOf = () => {
+    const modal = PolishDialog(entryProps(loaded, store, { t }));
+    const body = (modal.children ?? []).find((entry) => entry?.props?.className === "dsh-pp-body");
+    return (body.children ?? [])[0];
+  };
+
+  store.actions.start({ original: "raw" });
+  const loading = walk(toolbarOf());
+  assert.ok(loading.some((entry) => entry.type?.name === "ModePicker"), "the mode picker survives a running call");
+  assert.equal(loading.some((entry) => entry.type?.name === "ViewTabs"), false, "no tabs while there is nothing to compare");
+  assert.equal(loading.some((entry) => entry.type?.name === "VariantsPicker"), false, "no count picker mid-run: it would change nothing");
+
+  store.actions.succeed({ prompt: "rewritten", structured: true });
+  const ready = walk(toolbarOf());
+  const tabs = ready.find((entry) => entry.type?.name === "ViewTabs");
+  assert.ok(tabs !== undefined, "the view tabs appear once there is an answer");
+  assert.deepEqual(tabs.props.view, "compare");
+});
+
+test("dialog: the mode picker lists every mode and reports the choice", async () => {
+  const loaded = await loadBundle();
+  const { ModePicker, KNOWN_MODES } = loaded.exports.__test;
+  const chosen = [];
+  const tree = walk(ModePicker({ mode: "polish", modes: KNOWN_MODES, onChange: (value) => chosen.push(value), t: (key) => key }));
+  const select = tree.find((entry) => entry.type === "select");
+  assert.deepEqual(select.props.value, "polish");
+  const options = tree.filter((entry) => entry.type === "option").map((entry) => entry.props.value);
+  assert.deepEqual(options, KNOWN_MODES);
+  select.props.onChange({ target: { value: "concise" } });
+  assert.deepEqual(chosen, ["concise"]);
+});
+
+test("dialog: an alternative picker appears only when there is more than one answer", async () => {
+  const loaded = await loadBundle();
+  const { CandidatePicker } = loaded.exports.__test;
+  const t = (key, vars) => (vars === undefined ? key : `${key}:${String(vars.index)}`);
+
+  assert.equal(CandidatePicker({ candidates: [{ prompt: "only" }], activeIndex: 0, onSelect: () => {}, t }), null);
+
+  const picked = [];
+  const tree = walk(
+    CandidatePicker({
+      candidates: [{ prompt: "a", label: "简洁" }, { prompt: "b" }],
+      activeIndex: 1,
+      onSelect: (index) => picked.push(index),
+      t
+    })
+  );
+  const buttons = tree.filter((entry) => entry.type === "button");
+  assert.equal(buttons.length, 2);
+  assert.equal(tree.some((entry) => entry.text === "简洁"), true, "the model's own name is used when it gave one");
+  assert.equal(tree.some((entry) => entry.text === "variants.candidate:2"), true, "otherwise the ordinal");
+  assert.equal(buttons[1].props["aria-pressed"], "true");
+  buttons[0].props.onClick();
+  assert.deepEqual(picked, [0]);
+});
+
+test("dialog: the diff view renders the Host's segments with their own classes", async () => {
+  const loaded = await loadBundle();
+  const { DiffView } = loaded.exports.__test;
+  const tree = walk(
+    DiffView({
+      label: "差异",
+      t: (key) => key,
+      diff: {
+        segments: [
+          { kind: "same", text: "keep " },
+          { kind: "del", text: "old" },
+          { kind: "add", text: "new" }
+        ],
+        added: 1,
+        removed: 1
+      }
+    })
+  );
+  const marked = tree.filter((entry) => entry.props?.className?.startsWith("dsh-pp-diff"));
+  assert.ok(marked.some((entry) => entry.props.className === "dsh-pp-diffDel"), "a removed run gets the delete class");
+  assert.ok(marked.some((entry) => entry.props.className === "dsh-pp-diffAdd"), "an added run gets the insert class");
+  const texts = tree.map((entry) => entry.text).filter(Boolean);
+  assert.ok(texts.includes("keep "), "unchanged text keeps its own node");
+  assert.ok(texts.includes("old"));
+  assert.ok(texts.includes("new"));
+  assert.ok(texts.includes("+1") && texts.includes("-1"), "the counters match the segments");
+});
+
+test("dialog: the lint panel separates what was fixed from what is left", async () => {
+  const loaded = await loadBundle();
+  const { LintPanel } = loaded.exports.__test;
+  const table = {
+    "lint.rule.vague-wording": "含糊表述",
+    "lint.rule.hedging": "模糊限定词",
+    "lint.deltaUp": "清晰度 +{delta}",
+    "lint.score": "清晰度 {score}"
+  };
+  const t = (key, vars) => {
+    const text = table[key] ?? key;
+    return vars === undefined ? text : Object.entries(vars).reduce((acc, [name, value]) => acc.replace(`{${name}}`, String(value)), text);
+  };
+
+  const tree = walk(
+    LintPanel({
+      lint: {
+        before: { score: 62, findings: [{ id: "vague-wording" }, { id: "hedging" }] },
+        after: { score: 88, findings: [{ id: "hedging" }] },
+        delta: { scoreDelta: 26, fixed: ["vague-wording"], introduced: [] }
+      },
+      t
+    })
+  );
+  assert.ok(tree.some((entry) => entry.text === "含糊表述"), "a rule that disappeared is named as fixed");
+  assert.ok(tree.some((entry) => entry.text === "模糊限定词"), "a rule that survived is named too");
+  assert.ok(tree.some((entry) => typeof entry.text === "string" && entry.text.includes("26")), "the score movement is shown");
+});
+
+test("dialog: a lint-free pair says so instead of rendering an empty list", async () => {
+  const loaded = await loadBundle();
+  const { LintPanel } = loaded.exports.__test;
+  const tree = walk(
+    LintPanel({
+      lint: { before: { score: 100, findings: [] }, after: { score: 100, findings: [] }, delta: { scoreDelta: 0, fixed: [], introduced: [] } },
+      t: (key) => key
+    })
+  );
+  assert.ok(tree.some((entry) => entry.text === "lint.clean"));
+});
+
+test("dialog: a preset press renders locally and writes the result into the composer", async () => {
+  const loaded = await loadBundle();
+  const { PolishDialog, createStore, dictionaries } = loaded.exports.__test;
+  const store = createStore();
+  const zh = dictionaries.zh;
+  const written = [];
+  const calls = [];
+  loaded.exports.apply(fakeClientCtx());
+  store.actions.start({ original: "the draft" });
+  store.actions.succeed({ prompt: "rewritten", structured: true });
+
+  await withFetch(
+    async (url, init) => {
+      calls.push({ url, body: JSON.parse(init.body) });
+      if (url === "/prompt-polish/meta") {
+        return { async json() { return { ok: true, value: { presets: [{ id: "code-review", category: "code" }], modes: [{ id: "polish" }], historySize: 20 } }; } };
+      }
+      // The Host answers `{ id, prompt }`; `text` is only a tolerated alias.
+      return { async json() { return { ok: true, value: { id: "code-review", prompt: "rendered template" } }; } };
+    },
+    async () => {
+      // One render per call, because `entryProps` is what resets the stub's hook
+      // cursor — the same contract React's own render pass provides.
+      const render = () =>
+        PolishDialog(
+          entryProps(loaded, store, {
+            inputActions: { setDraft: (text) => written.push(text) },
+            t: (key) => zh[key] ?? key
+          })
+        );
+      const toolbarOf = (modal) => {
+        const body = (modal.children ?? []).find((entry) => entry?.props?.className === "dsh-pp-body");
+        return (body.children ?? [])[0];
+      };
+
+      // The template button lives in the toolbar; pressing it loads the catalogue.
+      const presetButton = (toolbarOf(render()).children ?? [])
+        .filter((entry) => entry?.props?.onClick !== undefined)
+        .pop();
+      assert.ok(presetButton !== undefined, "the toolbar carries a template button");
+      presetButton.props.onClick();
+      await settle();
+
+      // The menu is a component of its own, so it is rendered directly: a stub
+      // `createElement` records the element and never expands it.
+      const menu = walk(render()).find((entry) => entry.type?.name === "PresetPicker");
+      assert.ok(menu !== undefined, "the catalogue arrived and the menu is offered");
+      const presetTree = walk(menu.type(menu.props));
+      const preset = presetTree.find((entry) => entry.props?.["data-prompt-polish"] === "preset-code-review");
+      assert.ok(preset !== undefined, "the preset is listed under its group");
+      preset.props.onClick();
+      await settle();
+    }
+  );
+
+  const presetCall = calls.find((entry) => entry.url === "/prompt-polish/preset");
+  assert.deepEqual(presetCall.body, { preset: "code-review", text: "the draft" });
+  assert.deepEqual(written, ["rendered template"]);
+});
+
+test("dialog: a preset category the client has never heard of is still offered", async () => {
+  // The Host owns the catalogue, so it may grow a category before the client knows
+  // its label. Dropping it from the menu would advertise presets `/meta` returns and
+  // then make them unreachable.
+  const loaded = await loadBundle();
+  const { PresetPicker, dictionaries } = loaded.exports.__test;
+  const tree = walk(
+    PresetPicker({
+      presets: [
+        { id: "code-review", category: "code" },
+        { id: "brand-new", category: "brandnew" }
+      ],
+      onPick: () => {},
+      t: (key) => dictionaries.zh[key] ?? key
+    })
+  );
+  const ids = tree.map((entry) => entry.props?.["data-prompt-polish"]).filter(Boolean);
+  assert.deepEqual(ids, ["preset-code-review", "preset-brand-new"]);
+});
+
+test("dialog: applying a preset is undoable, like any other replacement", async () => {
+  // A template replaces the whole draft — the largest edit the panel makes. Leaving
+  // it off the undo list meant 撤销 silently skipped the change most worth undoing.
+  const loaded = await loadBundle();
+  const { PolishDialog, createStore } = loaded.exports.__test;
+  const store = createStore();
+  const written = [];
+  loaded.exports.apply(fakeClientCtx());
+  store.actions.start({ original: "我的草稿" });
+  store.actions.succeed({ prompt: "我的草稿（改写）", structured: true });
+
+  await withFetch(
+    async (url) => {
+      if (url === "/prompt-polish/meta") {
+        return { async json() { return { ok: true, value: { modes: [{ id: "polish" }], presets: [{ id: "code-review", category: "code" }] } }; } };
+      }
+      return { async json() { return { ok: true, value: { id: "code-review", prompt: "按模板渲染的内容" } }; } };
+    },
+    async () => {
+      const render = () => PolishDialog(entryProps(loaded, store, { inputActions: { setDraft: (text) => written.push(text) }, t: (key) => key }));
+      const body = (render().children ?? []).find((entry) => entry?.props?.className === "dsh-pp-body");
+      const toolbar = (body.children ?? [])[0];
+      (toolbar.children ?? []).filter((entry) => entry?.props?.onClick !== undefined).pop().props.onClick();
+      await settle();
+
+      const menu = walk(render()).find((entry) => entry.type?.name === "PresetPicker");
+      const preset = walk(menu.type(menu.props)).find((entry) => entry.props?.["data-prompt-polish"] === "preset-code-review");
+      preset.props.onClick();
+      await settle();
+    }
+  );
+
+  assert.deepEqual(written, ["按模板渲染的内容"]);
+  const history = store.getSnapshot().history;
+  assert.equal(history.length, 1);
+  assert.deepEqual({ from: history[0].from, to: history[0].to }, { from: "我的草稿", to: "按模板渲染的内容" });
+});
+
+test("dialog: a preset answer shaped like the Host's really is written into the composer", async () => {
+  // Regression: the Host names the rendered template `prompt`, and the client once
+  // read `text` — so the button worked in the test (whose fake answered `text`)
+  // and did nothing at all in the running app.
+  const loaded = await loadBundle();
+  const { PolishDialog, createStore } = loaded.exports.__test;
+  const store = createStore();
+  const written = [];
+  loaded.exports.apply(fakeClientCtx());
+  store.actions.start({ original: "draft" });
+  store.actions.succeed({ prompt: "rewritten", structured: true });
+
+  await withFetch(
+    async (url) => {
+      if (url === "/prompt-polish/meta") {
+        return { async json() { return { ok: true, value: { presets: [{ id: "code-review", category: "code" }], modes: [{ id: "polish" }] } }; } };
+      }
+      return { async json() { return { ok: true, value: { id: "code-review", prompt: "从模板渲染出来的内容" } }; } };
+    },
+    async () => {
+      const render = () => PolishDialog(entryProps(loaded, store, { inputActions: { setDraft: (text) => written.push(text) } }));
+      const body = (render().children ?? []).find((entry) => entry?.props?.className === "dsh-pp-body");
+      const toolbar = (body.children ?? [])[0];
+      (toolbar.children ?? []).filter((entry) => entry?.props?.onClick !== undefined).pop().props.onClick();
+      await settle();
+
+      const menu = walk(render()).find((entry) => entry.type?.name === "PresetPicker");
+      const preset = walk(menu.type(menu.props)).find((entry) => entry.props?.["data-prompt-polish"] === "preset-code-review");
+      preset.props.onClick();
+      await settle();
+    }
+  );
+
+  assert.deepEqual(written, ["从模板渲染出来的内容"]);
+});
+
+test("dialog: retry bypasses the Host cache, because a retry wants a different answer", async () => {
+  // Without `force`, "重新美化" re-sends the identical draft+mode+count and the Host
+  // answers from its cache — the human presses retry and gets the same rewrite back.
+  const loaded = await loadBundle();
+  const { PolishDialog, createStore } = loaded.exports.__test;
+  const store = createStore();
+  const bodies = [];
+  loaded.exports.apply(fakeClientCtx());
+  store.actions.start({ original: "raw draft" });
+  store.actions.fail({ message: "boom", code: "transport-failure" });
+
+  await withFetch(
+    async (url, init) => {
+      if (url === "/prompt-polish/polish") bodies.push(JSON.parse(init.body));
+      return { async json() { return { ok: true, value: { prompt: "x", structured: true } }; } };
+    },
+    async () => {
+      const props = entryProps(loaded, store, { t: (key) => key });
+      const footer = walk(PolishDialog(props)).find((entry) => entry.props?.className === "dsh-pp-dialog").props.footer;
+      // Stub `createElement` keeps the label in `children`, not in props.
+      // The error footer is retry-then-close, both ghost buttons; `walk` keeps only
+      // `type`/`props`, so the label is not reachable from here — the first ghost
+      // button is the retry.
+      const retry = walk(footer).find((entry) => entry.props?.variant === "ghost" && entry.props?.onClick !== undefined);
+      assert.ok(retry !== undefined, "the error state offers a retry");
+      retry.props.onClick();
+      await settle();
+    }
+  );
+
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0].force, true, "a retry must not be answered from the cache");
+});
+
+test("requestLocal: a no-model action never touches the model route", async () => {
+  const loaded = await loadBundle();
+  const { requestLocal } = loaded.exports.__test;
+  const calls = [];
+  const result = await withFetch(
+    async (url, init) => {
+      calls.push({ url, init });
+      return { async json() { return { ok: true, value: { text: "ok" } }; } };
+    },
+    () => requestLocal("preset", { preset: "x", text: "y" })
+  );
+  assert.equal(result.ok, true);
+  assert.equal(calls[0].url, "/prompt-polish/preset");
+  assert.equal(calls[0].init.method, "POST");
+});
+
+test("requestLocal: an unreachable Host is a refusal, not a thrown promise", async () => {
+  const loaded = await loadBundle();
+  const { requestLocal } = loaded.exports.__test;
+  const result = await withFetch(
+    async () => {
+      throw new Error("offline");
+    },
+    () => requestLocal("lint", { text: "x" })
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "network");
+});
+
+//#endregion

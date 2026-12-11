@@ -53,8 +53,26 @@ test("effectiveConfig: defaults are complete and closed", () => {
     timeoutMs: 150_000,
     reasoningEffort: undefined,
     retryDelaysMs: [2000, 4000],
+    maxVariants: 3,
+    cacheTtlMs: 600_000,
+    historySize: 20,
     trustedHosts: []
   });
+});
+
+test("effectiveConfig: the multi-candidate, cache, and history knobs are clamped", () => {
+  // Variants are capped at 3: every extra candidate lengthens the one call that
+  // holds the gateway's only admission slot.
+  assert.equal(effectiveConfig({ maxVariants: 9 }).maxVariants, 3);
+  assert.equal(effectiveConfig({ maxVariants: 0 }).maxVariants, 1);
+  assert.equal(effectiveConfig({ maxVariants: "lots" }).maxVariants, 3);
+  // A cache TTL of 0 is meaningful: it disables the cache rather than expiring
+  // every entry instantly with a 1ms floor.
+  assert.equal(effectiveConfig({ cacheTtlMs: 0 }).cacheTtlMs, 0);
+  assert.equal(effectiveConfig({ cacheTtlMs: -1 }).cacheTtlMs, 600_000);
+  assert.equal(effectiveConfig({ cacheTtlMs: 9e9 }).cacheTtlMs, 3_600_000);
+  assert.equal(effectiveConfig({ historySize: 0 }).historySize, 0);
+  assert.equal(effectiveConfig({ historySize: 500 }).historySize, 100);
 });
 
 test("effectiveConfig: retryDelaysMs is sanitized, and an empty list disables retrying", () => {

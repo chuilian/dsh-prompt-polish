@@ -22,6 +22,13 @@ difference: the rewrite is **reviewed before it is applied** rather than substit
 | 5 | Show a before/after comparison | `PolishDialog` — two panes, the change list, the summary, and the route/timing/character meta line |
 | 6 | Add a visually obvious button in the composer | `PolishButton` in `conversation.input.right`: an accent-outlined pill with a sparkle icon and a label |
 | 7 | Fast, without disturbing normal typing | one HTTP round trip; the button prevents `mousedown` from moving focus; the draft is only written on explicit confirmation; a busy state blocks double submission |
+| 8 | Change what the rewrite is asked to do, not only how it reads | six modes resolved by `resolveMode()`; the mode travels with the request and is echoed back |
+| 9 | Offer alternatives without a second round trip per alternative | `variants` in one call; `candidates` in one reply; `CandidatePicker` switches the panes |
+| 10 | Show what changed, not just the result | `POST /prompt-polish/diff` → `DiffView`, word-level and CJK-aware |
+| 11 | Work when the model route is busy or absent | `lint`, `preset`, and `diff` answer before any route is resolved; presets render locally |
+| 12 | Say whether the rewrite is actually better | a Host-side lint score for both sides plus the fixed/surviving rule lists |
+| 13 | Never lose a draft that was replaced | `history` bounded by `historySize`, with undo and redo |
+| 14 | Never spend quota on an identical draft twice | result cache keyed by draft, mode, variant count, and route; `cached: true` is reported |
 
 ## Surface
 
@@ -76,20 +83,71 @@ single constant to change.
 
 `reason` is one of `disabled`, `no-llm-service`, `no-model-route`, or `null`.
 
+### `GET /prompt-polish/meta`
+
+The catalogue the panel needs and the model route cannot provide: the preset library, the
+mode ids the Host will accept, and the history bound.
+
+```json
+{ "ok": true, "value": {
+  "presets": [{ "id": "code-review", "category": "code" }],
+  "modes": [{ "id": "polish", "default": true }, { "id": "clarify", "default": false }],
+  "maxVariants": 3,
+  "maxInputChars": 8000,
+  "historySize": 20 } }
+```
+
+`modes` is a list of objects rather than bare ids because `default` is part of the contract: a
+client that arrives before the catalogue does still has to know which mode the Host will use
+when none is asked for.
+
+`historySize` is served rather than duplicated in the client so one config key governs both
+sides: the panel's undo bound and this document's table cannot drift apart.
+
+### The three no-model actions
+
+`POST /prompt-polish/lint`, `/preset`, and `/diff` answer **before** any route or credential
+is resolved, because they are exactly what a deployment with no usable model still needs: a
+lint score, a template, and a diff all work on text the browser already has.
+
+| Action | Request | Answer |
+|---|---|---|
+| `lint` | `{ "text": string }` | `{ score, findings: [{ id, severity, excerpt }] }` |
+| `preset` | `{ "preset": string, "text": string }` | `{ text }` — the template rendered with the draft carried in; `400` when the preset id is unknown or the draft is over the cap |
+| `diff` | `{ "before": string, "after": string }` | `{ segments: [{ kind: "same"\|"del"\|"add", text }] }` |
+
+The client calls these with a short local deadline of its own (`LOCAL_TIMEOUT_MS`), not the
+model deadline: they are microseconds of CPU, and making a lint wait out a 150-second model
+budget would be a bug, not a policy.
+
 ### `POST /prompt-polish/polish`
 
-Request: `{ "text": string, "locale"?: string, "sessionId"?: string }`
+Request: `{ "text": string, "locale"?: string, "sessionId"?: string, "mode"?: string, "variants"?: number }`
+
+`mode` is resolved through `resolveMode`; an unknown id falls back to `polish` rather than
+failing, so a client from a newer release still gets a rewrite. `variants` is clamped to
+`1…maxVariants`; above 1 the reply carries a `candidates` array and the top-level fields
+repeat the first candidate, so a client that knows nothing about alternatives still works.
 
 Success:
 
 ```json
 { "ok": true, "value": {
   "original": "…", "prompt": "…", "changes": ["…"], "summary": "…",
-  "structured": true, "unchanged": false,
+  "structured": true, "unchanged": false, "truncated": false, "cached": false,
+  "mode": "polish",
+  "candidates": [{ "prompt": "…", "changes": ["…"], "summary": "…", "label": "简洁" }],
+  "lint": { "before": { "score": 62, "findings": [] }, "after": { "score": 88, "findings": [] },
+            "delta": { "scoreDelta": 26, "fixed": ["vague-wording"], "introduced": [] } },
   "route": { "provider": "…", "model": "…", "source": "config|agent-default-model" },
   "elapsedMs": 6969,
   "usage": { "inputChars": 24, "outputChars": 612 } } }
 ```
+
+`cached: true` means the answer came from the result cache and no model call happened; the
+panel says so instead of showing a duration that would be a lie. `lint` is computed on the
+Host for both sides of the rewrite, so "the rewrite scores better" is measured rather than
+asserted.
 
 Refusal: `{ "ok": false, "code": string, "message": string }` with an HTTP status that matches
 the class of failure — 400 for the draft, 403 for the caller, 404 disabled/unknown action, 405
@@ -198,6 +256,18 @@ either both used or both ignored, and `trustedHosts` entries are shape-checked b
 widen an access decision. `enabled` is read per request so turning the plugin off in the
 profile takes effect without a remount.
 
+| Key | Clamp |
+|---|---|
+| `maxInputChars` | positive; the draft cap |
+| `maxOutputTokens` | positive; the output cap |
+| `timeoutMs` | positive; the whole call's deadline, shared by every retry |
+| `reasoningEffort` | `off`/`low`/`medium` honoured, `high`/`max` capped to `medium` |
+| `retryDelaysMs` | non-negative numbers; `[]` disables re-asking |
+| `maxVariants` | `1…3` |
+| `cacheTtlMs` | `0…`; `0` disables the cache |
+| `historySize` | `0…100`; `0` disables undo |
+| `trustedHosts` | shape-checked authorities only |
+
 ## State machine (client)
 
 ```
@@ -231,15 +301,39 @@ There is no cross-entry hand-off left to police: the button and the panel are ha
 session-scoped store by DSH, and the panel's retry and replace actions are ordinary store
 actions. A session switch unmounts the composer, which unmounts the panel with it.
 
+`ready` also carries the parts that are not one rewrite: `candidates` (with `activeIndex`),
+`view` (one of `compare`, `diff`, `original`, `polished`), `lint`, `diff`, and `history`.
+
+Two rules keep those coherent:
+
+- **One mapper.** `succeed` and `selectCandidate` both write the panes through the same
+  `applyCandidate`, so switching alternatives and landing the first answer can never disagree
+  about which field means what.
+- **Late work loses.** The diff is a second, local request that lands after the rewrite. It
+  checks the run ticket inside its continuation and drops itself when another run has since
+  taken the seat — otherwise a slow diff for an old draft would paint over a newer answer's
+  panes. The same ticket already guarded the rewrite itself.
+
+`history` is bounded by the Host's `historySize`, not by a client constant, and pushing a new
+entry after an undo truncates the undone tail: "redo" must never resurrect a rewrite the human
+has since replaced with a different one. Two further rules come from the panel staying open
+after a replacement — without them the buttons in that footer would be unreachable or wrong:
+
+- **Replace does not close the panel.** Closing it would hide the undo the same click created.
+  A repeated press on the same answer records one entry, not two, so undo goes back one
+  replacement rather than pressing twice for the same step.
+- **A preset write is a replacement.** It goes through `pushHistory` like an accepted rewrite,
+  because a template swaps the whole draft — the change most worth undoing.
+
 ## Verification performed
 
 | Check | Result |
 |---|---|
-| Host policy unit tests (28) | pass |
-| Host route tests, including access fences, every finish reason, the deadline, and body overflow, caller disconnection, and the log record of a failed call (19) | pass |
-| Diagnostics tests: fingerprint stability, message- and draft-text absence, stack-header absence, frame retention, logger-less operation (11) | pass |
-| Client bundle tests: platform-table imports, registration surface under a registry that enforces `one handle, one scope`, store transitions and the three panel states, click → POST → panel, apply/retry/copy, panel cancellation and stale-answer rejection (32) | pass |
-| `npm test` | 90 pass, 0 fail |
+| Host policy unit tests: config clamps, effort narrowing, congestion wording, framing, decoding, cancellation (`tests/host/prompt.test.js`, 38) | pass |
+| Host route tests: access fences, every finish reason, the deadline, body overflow, caller disconnection, the log record of a failed call, the three no-model actions, cache and force, the variant clamp, and per-candidate lint (`tests/host/routes.test.js`, 34) | pass |
+| Diagnostics tests: fingerprint stability, message- and draft-text absence, stack-header absence, frame retention, logger-less operation (`tests/host/diagnostics.test.js`, 11) | pass |
+| Client bundle tests: platform-table imports, registration surface under a registry that enforces `one handle, one scope`, store transitions and the three panel states, click → POST → panel, apply/retry/copy/undo/redo, panel cancellation and stale-answer rejection, candidate switching, the preset write-back, and the dictionary coverage of every advertised mode and preset (`tests/client/bundle.test.js`, 57) | pass |
+| `npm test` | 140 pass, 0 fail |
 | Bundle installation through `pluginManager/installBundle` | `application: applied`, `changed: true`, no warnings |
 | Live Host route on the running GUI | `GET /prompt-polish/status` → `ready: true`. Observed routes differ over time: `deepseek-official / deepseek-flash` when first recorded, `minimax-cn / MiniMax-M3.1-Flash-Preview` on 2026-10-13, `deepseek-account / deepseek-flash` on 2026-10-19 — the route follows the profile default, not a pin |
 | Live client-module graph | `dsh-prompt-polish/client.js` present in `__DSH_BOOT__` |

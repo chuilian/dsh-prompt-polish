@@ -12,12 +12,30 @@ replace the composer draft or copy the rewrite. Nothing is sent to the agent unt
 you send it yourself. The rewrite preserves intent, removes vagueness, fixes language,
 improves logic and executability, and reproduces code and paths verbatim.
 
+Around that one call the panel adds what does not need a model at all:
+
+- **Six modes** — `polish`, `clarify`, `structure`, `concise`, `spec`, `diagnose` — chosen
+  from the toolbar; the mode changes the task, not just the tone.
+- **Alternatives** — ask for 2 or 3 rewrites and switch between them; the diff and the lint
+  score follow the selection.
+- **A word-level diff** — what was added and removed, token by token, CJK-aware.
+- **A local lint score** — eleven rule checks on the Host with no model call, shown as
+  before → after with the rules that were fixed and the rules that survived.
+- **Preset templates** — five categories of skeleton rendered locally, so they work exactly
+  when the model route is busy.
+- **Undo and redo** — the last 20 replacements can be stepped back and walked forward again
+  without re-running anything; a preset write counts as a replacement.
+- **A busy route says so** — a 429 at admission is retried on `retryDelaysMs` and then reported
+  as `model-busy` ("the model is busy, try again in a few seconds"), not as a generic failure.
+- **A result cache** — an identical draft asked twice inside `cacheTtlMs` is answered from
+  memory and the panel says so.
+
 ## Configuration
 
 Optional, in this plugin row's config block: `enabled`, `provider`/`model` (pin a
 route), `maxInputChars` (8000), `maxOutputTokens` (16384), `timeoutMs` (150000),
-`reasoningEffort`, `retryDelaysMs`, `trustedHosts`. See the [README](../README.md) for
-details.
+`reasoningEffort`, `retryDelaysMs`, `maxVariants` (3), `cacheTtlMs` (600000),
+`historySize` (20), `trustedHosts`. See the [README](../README.md) for details.
 
 ## Security
 

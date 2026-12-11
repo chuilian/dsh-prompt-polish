@@ -22,6 +22,8 @@ Click **美化** (or **Polish**) in the composer's control row:
 4. **替换输入框** replaces the draft so you can keep editing or send it. **复制** copies the
    rewrite, **重新美化** runs the model again.
 
+Everything else the panel offers is described under [Beyond one rewrite](#beyond-one-rewrite).
+
 The rewriting policy, in the order the instructions state it:
 
 | Duty | What that means in practice |
@@ -80,6 +82,67 @@ change to `lib/client.js` needs a page refresh. Nothing here hot-reloads.
 > without a `no handleResolutionPolicyViolations` callback), install from GitHub
 > instead, or register the bundle by hand.
 
+## Beyond one rewrite
+
+A single rewrite is the core, but a draft is usually the wrong shape before it is the wrong
+words, and the one thing a model call cannot do is run while the session is generating. The
+panel therefore carries a set of things that cost nothing on the model route.
+
+### Six modes
+
+The picker in the panel's toolbar changes *what* the model is asked to do, not just how it
+says it:
+
+| Mode | What it produces |
+|---|---|
+| `polish` | The default rewrite: same intent, concrete, checkable |
+| `clarify` | Keeps the draft as an interview: it turns the ambiguity into the questions that must be answered first |
+| `structure` | Reorganises the draft into goal → requirements → constraints → deliverables → acceptance criteria without adding content |
+| `concise` | Cuts to the shortest version that still carries every constraint and datum |
+| `spec` | Expands the draft into an implementable specification, marking every invented detail as an explicit placeholder |
+| `diagnose` | Reframes the draft as a debugging request: symptom, expected behaviour, evidence, and the checks that would isolate it |
+
+### Alternatives, side by side
+
+Asking for 2 or 3 alternatives returns 2 or 3 complete rewrites; the picker above the panes
+switches between them and the diff and lint panels follow the selection. The model names each
+one when it can, so "which of these is the terser one" is answerable without reading all of
+them.
+
+### A word-level diff
+
+The **差异** tab marks what was actually added and removed, token by token, CJK-aware (a
+Chinese character is its own token, so a Chinese draft does not collapse into one
+all-or-nothing block). This is the fastest answer to "did it change my constraints".
+
+### A local lint score
+
+Every rewrite is scored by a rule-based check that runs **on the Host, with no model call**:
+vague wording, missing acceptance criteria, missing deliverable, run-on sentences, unclosed
+code fences, leftover placeholders, unbounded scope, hedging, vague references, filler, and
+missing structure. The panel shows the score before and after, which rules disappeared, and
+which survived. A rewrite that scores worse is visible as such.
+
+### Preset templates
+
+Ten prompt skeletons in five categories — code, debug, data, ops, writing — rendered locally
+with the draft carried into the template. A preset is the answer when the route is busy: it
+needs no model at all, so it works precisely when the polish cannot. Pressing one writes the
+rendered prompt straight into the composer, and that write is undoable like any other.
+
+### Undo and redo
+
+Replacing the draft is recorded — including a replacement made by a preset — so **撤销** steps
+back through the last 20 replacements (the bound is `historySize`) and **重做** walks forward
+again, without re-running anything. The panel stays open after a replacement for exactly this
+reason: closing it would hide the undo that the same click just created.
+
+### A result cache
+
+An identical draft asked for twice within `cacheTtlMs` is answered from memory, and the panel
+says so instead of pretending a model call just happened. The cache is keyed by draft, mode,
+alternative count and route, so changing any of those is a real call.
+
 ## Configuration
 
 Optional, read from this plugin row's `config:` block. A later patch layer replaces the whole
@@ -94,6 +157,9 @@ block rather than merging into it, so restate any key you keep.
 | `timeoutMs` | `150000` | Deadline for one polishing call. Measured on the live installation: 46–65 s per call, flat across draft sizes (see [Measured behaviour](#measured-behaviour)). The old `90000` default was tight for anything longer |
 | `reasoningEffort` | unset | `off`/`low`/`medium` are honoured; `high`/`max` are capped to `medium`. Unset leaves the route's own default, which is often `high` — correct, but slow on long drafts |
 | `retryDelaysMs` | `[2000, 4000]` | Waits between attempts when the route refuses for lack of capacity — two re-asks, about six seconds in all. `[]` switches the re-asking off |
+| `maxVariants` | `3` | Most alternatives one run may ask for. Clamped to 1–3; the client cannot ask for more |
+| `cacheTtlMs` | `600000` | How long an identical draft may reuse its answer. `0` disables the cache entirely |
+| `historySize` | `20` | How many accepted rewrites the panel can undo. Clamped to 0–100; `0` turns the undo list off |
 | `trustedHosts` | `[]` | Extra non-loopback authorities allowed to call the routes |
 
 Changing any of these takes effect on the next request; no remount is needed.
@@ -119,16 +185,22 @@ gone.
 ## How it works
 
 ```
-composer draft ──click──▶ POST /prompt-polish/polish
+composer draft ──click──▶ POST /prompt-polish/polish  { text, mode, variants }
                               │
                               ├─ caller fences (loopback/trusted authority, no cross-site)
                               ├─ draft validation (non-empty, under the character cap)
                               ├─ route resolution (pinned → profile default model)
+                              ├─ result cache (same draft + mode + count + route → no call)
                               ├─ ctx.llm.stream({ system, messages, maxTokens, purpose })
                               ├─ caller disconnection (panel closed → the model call is aborted)
-                              └─ reply decoding (JSON → prompt + changes + summary)
+                              ├─ reply decoding (JSON → 1…n candidates + changes + summary)
+                              └─ lint before/after (local rules, no model)
                               ▼
                      before/after panel ──替换输入框──▶ composer draft
+                              │
+                              └─ POST /prompt-polish/diff  (local, word-level)
+
+  no model at all:  POST /prompt-polish/{lint,preset,diff}  →  answered before a route is resolved
 ```
 
 - **Host half** (`lib/index.js`, `lib/host/*`): the route, the safety decisions, the model

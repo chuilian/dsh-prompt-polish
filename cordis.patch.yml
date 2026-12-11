@@ -14,6 +14,9 @@
 # | `timeoutMs` | `150000` | Deadline for one polishing call; measured 46–65 s per call and flat across draft sizes from 2000 to 8000 characters, so the old 90s default left little headroom |
 # | `reasoningEffort` | unset | `off`/`low`/`medium` accepted, `high`/`max` capped down to `medium`. Unset leaves the route's own default, which is often `high` and spends most of a call thinking about text it is about to rewrite |
 # | `retryDelaysMs` | `[2000, 4000]` | Waits between attempts when a gateway refuses for lack of capacity (one concurrent request per key); `[]` disables the re-asking |
+# | `maxVariants` | `3` | Most alternatives one run may ask for (clamped to 1–3) |
+# | `cacheTtlMs` | `600000` | How long an identical draft may reuse its answer; `0` disables the cache entirely |
+# | `historySize` | `20` | How many accepted rewrites the panel can undo (0–100) |
 # | `trustedHosts` | `[]` | Extra non-loopback authorities allowed to call the routes |
 
 - insert:

@@ -9,10 +9,21 @@
  */
 
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { beforeEach } from "node:test";
 
 import { effectiveConfig } from "../../lib/host/prompt.js";
+import { clearCache } from "../../lib/host/polish.js";
 import { registerPolishRoutes } from "../../lib/host/routes.js";
+
+/**
+ * The result cache is module-level on purpose — it exists to be shared by every
+ * request that reaches the route — so the tests must empty it between cases or a
+ * case that polishes "hi" would be answered from the previous case's cache and
+ * never touch its own fake model service.
+ */
+beforeEach(() => {
+  clearCache();
+});
 
 /** A minimal `IncomingMessage`. */
 function fakeRequest({ method = "POST", url = "/prompt-polish/polish", body, headers = {} } = {}) {
@@ -185,16 +196,35 @@ test("status: reports the profile's default model as a ready route", async () =>
   registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
   const response = await call(ctx, fakeRequest({ method: "GET", url: "/prompt-polish/status" }));
   assert.equal(response.status, 200);
-  assert.deepEqual(response.json(), {
-    ok: true,
-    value: {
-      enabled: true,
-      ready: true,
-      route: { provider: "deepseek-official", model: "deepseek-flash", source: "agent-default-model" },
-      reason: null,
-      timeoutMs: 150_000
-    }
+  const { cost: _cost, ...value } = response.json().value;
+  assert.deepEqual(value, {
+    enabled: true,
+    ready: true,
+    route: { provider: "deepseek-official", model: "deepseek-flash", source: "agent-default-model" },
+    reason: null,
+    timeoutMs: 150_000,
+    maxVariants: 3,
+    cacheTtlMs: 600_000
   });
+});
+
+test("status: reports the cost-control counters, so a busy deployment is visible", async () => {
+  const ctx = fakeHostCtx({
+    llm: fakeLlm(replyStream('{"prompt":"ok"}')),
+    agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) }
+  });
+  registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
+  const before = (await call(ctx, fakeRequest({ method: "GET", url: "/prompt-polish/status" }))).json().value.cost;
+  assert.equal(before.inflight, 0);
+  assert.equal(typeof before.cache.size, "number");
+  assert.equal(typeof before.cache.maxEntries, "number");
+  // Two identical polishes: the second is answered from the cache, and the
+  // counters say so — that is the evidence the cache is doing its job.
+  await call(ctx, fakeRequest({ body: { text: "count me" } }));
+  await call(ctx, fakeRequest({ body: { text: "count me" } }));
+  const after = (await call(ctx, fakeRequest({ method: "GET", url: "/prompt-polish/status" }))).json().value.cost;
+  assert.equal(after.cache.size, 1);
+  assert.ok(after.cache.hits >= 1, `expected a cache hit, got ${JSON.stringify(after.cache)}`);
 });
 
 test("status: exposes the Host timeout so a client can outwait it", async () => {
@@ -205,10 +235,16 @@ test("status: exposes the Host timeout so a client can outwait it", async () => 
 });
 
 test("status: names the reason when no polish can run", async () => {
+  /** Every status value carries the same cost-control block; it is asserted separately. */
+  function essential(value) {
+    const { cost: _cost, maxVariants: _maxVariants, cacheTtlMs: _cacheTtlMs, ...rest } = value;
+    return rest;
+  }
+
   const noLlm = fakeHostCtx();
   registerPolishRoutes(noLlm, { config: () => effectiveConfig(undefined) });
   const first = await call(noLlm, fakeRequest({ method: "GET", url: "/prompt-polish/status" }));
-  assert.deepEqual(first.json().value, {
+  assert.deepEqual(essential(first.json().value), {
     enabled: true,
     ready: false,
     route: null,
@@ -219,7 +255,7 @@ test("status: names the reason when no polish can run", async () => {
   const noRoute = fakeHostCtx({ llm: fakeLlm(replyStream("x")) });
   registerPolishRoutes(noRoute, { config: () => effectiveConfig(undefined) });
   const second = await call(noRoute, fakeRequest({ method: "GET", url: "/prompt-polish/status" }));
-  assert.deepEqual(second.json().value, {
+  assert.deepEqual(essential(second.json().value), {
     enabled: true,
     ready: false,
     route: null,
@@ -230,7 +266,7 @@ test("status: names the reason when no polish can run", async () => {
   const disabled = fakeHostCtx({ llm: fakeLlm(replyStream("x")) });
   registerPolishRoutes(disabled, { config: () => effectiveConfig({ enabled: false }) });
   const third = await call(disabled, fakeRequest({ method: "GET", url: "/prompt-polish/status" }));
-  assert.deepEqual(third.json().value, {
+  assert.deepEqual(essential(third.json().value), {
     enabled: false,
     ready: false,
     route: null,
@@ -290,6 +326,118 @@ test("polish: returns the rewrite, the edits, and the route it used", async () =
   assert.equal(options.messages[0].role, "user");
   assert.equal(options.messages[0].content[0].type, "text");
   assert.ok(options.messages[0].content[0].text.includes('"prompt":"rewrite this"'));
+});
+
+test("polish: alternatives come back as candidates, and each carries its own lint", async () => {
+  const llm = fakeLlm(
+    replyStream(
+      JSON.stringify({
+        candidates: [
+          { prompt: "把查询耗时降到 200ms 以内，并给出验证方式。", label: "精简" },
+          { prompt: "把「优化一下」改成可验收的目标：查询耗时降到 200ms 以内，并说明如何验证。", label: "结构化" }
+        ]
+      })
+    )
+  );
+  const ctx = fakeHostCtx({ llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) } });
+  registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
+  const response = await call(ctx, fakeRequest({ body: { text: "优化一下这个查询", variants: 2 } }));
+
+  assert.equal(response.status, 200);
+  const value = response.json().value;
+  assert.equal(value.candidates.length, 2);
+  assert.equal(value.prompt, value.candidates[0].prompt, "the top level repeats the first candidate");
+  assert.equal(value.variantCount, 2);
+  assert.deepEqual(value.candidates.map((entry) => entry.label), ["精简", "结构化"]);
+  // Every candidate is scored, and the draft's own report is shared: the panel
+  // cannot show one alternative's score against another alternative's text.
+  for (const candidate of value.candidates) {
+    assert.equal(typeof candidate.lint.after.score, "number");
+    assert.equal(typeof candidate.lint.delta.scoreDelta, "number");
+  }
+  assert.deepEqual(value.candidates[0].lint.after, value.lint.after);
+});
+
+test("polish: the alternative count is clamped, so a client cannot buy extra calls", async () => {
+  const llm = fakeLlm(replyStream('{"prompt":"done"}'));
+  const ctx = fakeHostCtx({ llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) } });
+  registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
+  await call(ctx, fakeRequest({ body: { text: "hi", variants: 99 } }));
+  assert.equal(llm.calls.length, 1, "one request, not 99");
+  const asked = llm.calls[0].messages[0].content[0].text;
+  assert.ok(asked.includes("3"), "the instruction asks for the clamped count");
+});
+
+test("polish: an unknown mode is substituted, and the substitution is reported", async () => {
+  const llm = fakeLlm(replyStream('{"prompt":"done"}'));
+  const ctx = fakeHostCtx({ llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) } });
+  registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
+  const response = await call(ctx, fakeRequest({ body: { text: "hi", mode: "from-a-newer-client" } }));
+  assert.equal(response.json().value.mode, "polish");
+});
+
+test("polish: an identical draft is answered from the cache, and says so", async () => {
+  const llm = fakeLlm(replyStream('{"prompt":"cached answer"}'));
+  const ctx = fakeHostCtx({ llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) } });
+  registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
+  const first = await call(ctx, fakeRequest({ body: { text: "同一个草稿" } }));
+  const second = await call(ctx, fakeRequest({ body: { text: "同一个草稿" } }));
+
+  assert.equal(first.json().value.cached, false);
+  assert.equal(second.json().value.cached, true);
+  assert.equal(llm.calls.length, 1, "the second answer cost no model call");
+  assert.equal(second.json().value.prompt, "cached answer");
+});
+
+test("polish: force bypasses the cache, which is what a retry means", async () => {
+  const llm = fakeLlm(replyStream('{"prompt":"first"}'));
+  const ctx = fakeHostCtx({ llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) } });
+  registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
+  await call(ctx, fakeRequest({ body: { text: "同一个草稿" } }));
+  const forced = await call(ctx, fakeRequest({ body: { text: "同一个草稿", force: true } }));
+  assert.equal(forced.json().value.cached, false);
+  assert.equal(llm.calls.length, 2);
+});
+
+test("no-model actions: lint, preset, and diff answer with no route and no credential", async () => {
+  // The point of these three: a deployment with no model at all must still be able
+  // to tell the human why the draft is unclear, and to hand them a template.
+  const ctx = fakeHostCtx({});
+  registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
+
+  const lint = await call(ctx, fakeRequest({ url: "/prompt-polish/lint", body: { text: "帮我优化一下那个东西" } }));
+  assert.equal(lint.status, 200);
+  assert.equal(lint.json().value.ok, false);
+  assert.ok(lint.json().value.findings.length > 0);
+
+  const preset = await call(ctx, fakeRequest({ url: "/prompt-polish/preset", body: { preset: "code-review", text: "看下这段代码" } }));
+  assert.equal(preset.status, 200);
+  assert.ok(preset.json().value.prompt.includes("看下这段代码"));
+  assert.equal(preset.json().value.id, "code-review");
+
+  const diff = await call(ctx, fakeRequest({ url: "/prompt-polish/diff", body: { before: "修复问题", after: "修复登录超时问题" } }));
+  assert.equal(diff.status, 200);
+  assert.ok(diff.json().value.segments.length > 0);
+});
+
+test("no-model actions: an unknown preset is a refusal with a code, not an empty template", async () => {
+  const ctx = fakeHostCtx({});
+  registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
+  const response = await call(ctx, fakeRequest({ url: "/prompt-polish/preset", body: { preset: "no-such-preset", text: "x" } }));
+  assert.equal(response.status, 400);
+  assert.equal(response.json().code, "unknown-preset");
+});
+
+test("meta: the catalogues carry the mode default and the history bound", async () => {
+  const ctx = fakeHostCtx({});
+  registerPolishRoutes(ctx, { config: () => effectiveConfig(undefined) });
+  const response = await call(ctx, fakeRequest({ method: "GET", url: "/prompt-polish/meta" }));
+  const value = response.json().value;
+  assert.equal(value.modes.find((entry) => entry.default === true).id, "polish");
+  assert.equal(value.historySize, 20);
+  assert.equal(value.maxVariants, 3);
+  assert.ok(value.presets.length >= 10);
+  assert.ok(value.presets.every((entry) => typeof entry.category === "string"));
 });
 
 test("polish: the instruction language follows the draft when the caller reports none", async () => {
@@ -506,7 +654,7 @@ test("model outcomes: every finish reason becomes an actionable refusal", async 
     },
     { retryDelaysMs: [] }
   );
-  const errorResponse = await call(errored, fakeRequest({ body: { text: "hi" } }));
+  const errorResponse = await call(errored, fakeRequest({ body: { text: "capacity case" } }));
   assert.equal(errorResponse.status, 502);
   assert.deepEqual(Object.keys(errorResponse.json()).sort(), ["code", "message", "ok"]);
   assert.equal(errorResponse.json().code, "model-busy");
@@ -515,12 +663,12 @@ test("model outcomes: every finish reason becomes an actionable refusal", async 
   const noAdapter = build(async function* stream() {
     yield { type: "finish", reason: { kind: "error", failure: { code: "NO_ADAPTER", message: "no adapter" } } };
   });
-  assert.equal((await call(noAdapter, fakeRequest({ body: { text: "hi" } }))).json().code, "provider-unavailable");
+  assert.equal((await call(noAdapter, fakeRequest({ body: { text: "adapter case" } }))).json().code, "provider-unavailable");
 
   const credential = build(async function* stream() {
     yield { type: "finish", reason: { kind: "error", failure: { code: "MISSING_CREDENTIAL", message: "no key" } } };
   });
-  assert.equal((await call(credential, fakeRequest({ body: { text: "hi" } }))).json().code, "missing-credential");
+  assert.equal((await call(credential, fakeRequest({ body: { text: "credential case" } }))).json().code, "missing-credential");
 
   // A cut-off reply used to be thrown away entirely, which turned a long draft
   // into a dead button after a minute of waiting. The completed part is now kept.
@@ -532,7 +680,7 @@ test("model outcomes: every finish reason becomes an actionable refusal", async 
     };
     yield { type: "finish", reason: { kind: "max-tokens" } };
   });
-  const truncatedResponse = await call(truncated, fakeRequest({ body: { text: "hi" } }));
+  const truncatedResponse = await call(truncated, fakeRequest({ body: { text: "truncated case" } }));
   assert.equal(truncatedResponse.status, 200);
   assert.equal(truncatedResponse.json().value.truncated, true);
   assert.equal(truncatedResponse.json().value.prompt, "先在 B 站检索零基础 AI 小说教学，再整理成可执行的学习路径。");
@@ -542,24 +690,24 @@ test("model outcomes: every finish reason becomes an actionable refusal", async 
     yield { type: "text-delta", index: 0, text: '{"prompt":"先在 B 站检索零基础 AI 小说' };
     yield { type: "finish", reason: { kind: "max-tokens" } };
   });
-  const unrecovableResponse = await call(unrecovable, fakeRequest({ body: { text: "hi" } }));
+  const unrecovableResponse = await call(unrecovable, fakeRequest({ body: { text: "unrecoverable case" } }));
   assert.equal(unrecovableResponse.status, 502);
   assert.equal(unrecovableResponse.json().code, "output-truncated");
 
   const empty = build(replyStream(""));
-  const emptyResponse = await call(empty, fakeRequest({ body: { text: "hi" } }));
+  const emptyResponse = await call(empty, fakeRequest({ body: { text: "empty case" } }));
   assert.equal(emptyResponse.status, 502);
   assert.equal(emptyResponse.json().code, "empty-output");
 
   const toolCall = build(async function* stream() {
     yield { type: "finish", reason: { kind: "tool-calls" } };
   });
-  assert.equal((await call(toolCall, fakeRequest({ body: { text: "hi" } }))).status, 502);
+  assert.equal((await call(toolCall, fakeRequest({ body: { text: "tool-call case" } }))).status, 502);
 
   const noFinish = build(async function* stream() {
     yield { type: "text-delta", index: 0, text: "orphan" };
   });
-  assert.equal((await call(noFinish, fakeRequest({ body: { text: "hi" } }))).json().code, "transport-failure");
+  assert.equal((await call(noFinish, fakeRequest({ body: { text: "no-finish case" } }))).json().code, "transport-failure");
 });
 
 test("model outcomes: a cut prose reply is refused, not pasted as a finished rewrite", async () => {
